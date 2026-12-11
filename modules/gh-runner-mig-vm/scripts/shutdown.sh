@@ -26,8 +26,24 @@ secrets=$(gcloud secrets versions access "$SECRET_VERSION" --secret="$SECRET_NAM
 # shellcheck disable=SC2046
 # we want to use wordsplitting
 export $(echo "$secrets" | jq -r "to_entries|map(\"\(.key)=\(.value|tostring)\")|.[]")
+
+# The default startup script installs into /runner (as root); custom startup scripts may
+# install elsewhere, e.g. /home/ubuntu/runner as a non-root user.
+RUNNER_DIR=""
+for d in /runner /home/*/runner; do
+    if [[ -x "$d/config.sh" ]]; then
+        RUNNER_DIR="$d"
+        break
+    fi
+done
+if [[ -z $RUNNER_DIR ]]; then
+    echo "no runner installation found; nothing to deregister"
+    exit 0
+fi
+RUNNER_USER=$(stat -c %U "$RUNNER_DIR")
+
 #stop and uninstall the runner service
-cd /runner || exit
+cd "$RUNNER_DIR" || exit
 ./svc.sh stop
 ./svc.sh uninstall
 if [[ -z $REPO_NAME ]]; then
@@ -37,5 +53,10 @@ else
     # Remove action runner from the repo
     POST_URL="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/actions/runners/remove-token"
 fi
+REMOVE_TOKEN=$(curl -sS --request POST --url "$POST_URL" --header "authorization: Bearer ${GITHUB_TOKEN}" --header "content-type: application/json" | jq -r .token)
 #remove the runner configuration
-RUNNER_ALLOW_RUNASROOT=1 /runner/config.sh remove --unattended --token "$(curl -sS --request POST --url "$POST_URL" --header "authorization: Bearer ${GITHUB_TOKEN}" --header "content-type: application/json" | jq -r .token)"
+if [[ $RUNNER_USER == "root" ]]; then
+    RUNNER_ALLOW_RUNASROOT=1 ./config.sh remove --unattended --token "$REMOVE_TOKEN"
+else
+    sudo -u "$RUNNER_USER" ./config.sh remove --unattended --token "$REMOVE_TOKEN"
+fi

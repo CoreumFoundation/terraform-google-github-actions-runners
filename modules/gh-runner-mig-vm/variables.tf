@@ -204,6 +204,30 @@ variable "schedule_weekend_min_replicas" {
   default     = 0
 }
 
+variable "schedule_scale_to_zero_off_hours" {
+  description = "With enable_schedule, use Cloud Scheduler to turn the autoscaler OFF and resize the MIG to 0 at working_hours_end (on working_days), and turn it back ON at working_hours_start. Scaling schedules alone cannot shrink the group. Jobs still running at working_hours_end are cancelled."
+  type        = bool
+  default     = true
+}
+
+variable "scheduler_region" {
+  description = "Cloud Scheduler region for the off-hours jobs. Defaults to var.region."
+  type        = string
+  default     = ""
+}
+
+variable "autoscaling_scale_in_max_replicas" {
+  description = "Max VMs the autoscaler may remove within autoscaling_scale_in_time_window_sec. Null disables scale-in control."
+  type        = number
+  default     = null
+}
+
+variable "autoscaling_scale_in_time_window_sec" {
+  description = "Time window for autoscaling_scale_in_max_replicas."
+  type        = number
+  default     = 600
+}
+
 variable "autoscaling_cpu_enabled" {
   description = "Enable CPU-based autoscaling. When enabled, instances will scale based on CPU utilization."
   type        = bool

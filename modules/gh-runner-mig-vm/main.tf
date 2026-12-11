@@ -182,6 +182,9 @@ module "mig" {
   min_replicas        = var.min_replicas
   max_replicas        = var.max_replicas
   cooldown_period     = var.cooldown_period
+  # The custom autoscaler (and the off-hours scheduler jobs) own the size. Without this the
+  # upstream module sets target_size = 1 and every apply resizes the group.
+  target_size = var.enable_schedule ? null : 1
 }
 
 /*****************************************
@@ -232,32 +235,45 @@ resource "google_compute_region_autoscaler" "runner_autoscaler" {
       }
     }
 
-    # Scale to configured replicas during working hours
+    dynamic "scale_in_control" {
+      for_each = var.autoscaling_scale_in_max_replicas != null ? [1] : []
+      content {
+        time_window_sec = var.autoscaling_scale_in_time_window_sec
+        max_scaled_in_replicas {
+          fixed = var.autoscaling_scale_in_max_replicas
+        }
+      }
+    }
+
+    # Scaling schedules only raise the floor (min replicas); they can never shrink the group.
+    # Off-hours scale-down to 0 is done by the Cloud Scheduler jobs below.
     scaling_schedules {
       name                  = "scale-working-hours"
-      description           = "Scale to ${var.schedule_working_hours_min_replicas} replicas during working hours (${var.schedule_working_hours_start}:00-${var.schedule_working_hours_end}:00)"
+      description           = "Keep at least ${var.schedule_working_hours_min_replicas} replicas during working hours (${var.schedule_working_hours_start}:00-${var.schedule_working_hours_end}:00)"
       min_required_replicas = var.schedule_working_hours_min_replicas
       schedule              = "0 ${var.schedule_working_hours_start} * * ${var.schedule_working_days}"
       time_zone             = var.schedule_timezone
       duration_sec          = local.working_hours_duration
     }
 
-    # Scale to configured replicas after working hours
-    scaling_schedules {
-      name                  = "scale-off-hours"
-      description           = "Scale to ${var.schedule_off_hours_min_replicas} replicas during off-hours"
-      min_required_replicas = var.schedule_off_hours_min_replicas
-      schedule              = "0 ${var.schedule_working_hours_end} * * ${var.schedule_working_days}"
-      time_zone             = var.schedule_timezone
-      duration_sec          = local.off_hours_duration
+    # Only useful with a non-zero floor; a 0 floor schedule is a no-op.
+    dynamic "scaling_schedules" {
+      for_each = var.schedule_off_hours_min_replicas > 0 ? [1] : []
+      content {
+        name                  = "scale-off-hours"
+        description           = "Keep at least ${var.schedule_off_hours_min_replicas} replicas during off-hours"
+        min_required_replicas = var.schedule_off_hours_min_replicas
+        schedule              = "0 ${var.schedule_working_hours_end} * * ${var.schedule_working_days}"
+        time_zone             = var.schedule_timezone
+        duration_sec          = local.off_hours_duration
+      }
     }
 
-    # Scale to configured replicas on weekends (if working_days doesn't cover all days)
     dynamic "scaling_schedules" {
-      for_each = var.schedule_working_days != "*" ? [1] : []
+      for_each = var.schedule_working_days != "*" && var.schedule_weekend_min_replicas > 0 ? [1] : []
       content {
         name                  = "scale-weekends"
-        description           = "Scale to ${var.schedule_weekend_min_replicas} replicas on weekends"
+        description           = "Keep at least ${var.schedule_weekend_min_replicas} replicas on weekends"
         min_required_replicas = var.schedule_weekend_min_replicas
         schedule              = "0 0 * * 6"
         time_zone             = var.schedule_timezone
@@ -265,4 +281,122 @@ resource "google_compute_region_autoscaler" "runner_autoscaler" {
       }
     }
   }
+
+  lifecycle {
+    # Toggled ON/OFF by the off-hours scheduler jobs; an apply at night must not turn it back on.
+    ignore_changes = [autoscaling_policy[0].mode]
+  }
+}
+
+/*****************************************
+  Off-hours scale to zero (Cloud Scheduler)
+  At working_hours_end: autoscaler OFF, then resize the MIG to 0.
+  At working_hours_start: autoscaler ON (the working-hours schedule then restores the floor).
+ *****************************************/
+locals {
+  scale_down_enabled = var.enable_schedule && var.schedule_scale_to_zero_off_hours
+  autoscaler_name    = "${local.instance_name}-autoscaler"
+  compute_api        = "https://compute.googleapis.com/compute/v1/projects/${var.project_id}/regions/${var.region}"
+  autoscaler_uri     = "${local.compute_api}/autoscalers?autoscaler=${local.autoscaler_name}"
+  scheduler_region   = var.scheduler_region != "" ? var.scheduler_region : var.region
+}
+
+resource "google_project_service" "cloudscheduler" {
+  count              = local.scale_down_enabled ? 1 : 0
+  project            = var.project_id
+  service            = "cloudscheduler.googleapis.com"
+  disable_on_destroy = false
+}
+
+resource "google_service_account" "runner_scheduler" {
+  count        = local.scale_down_enabled ? 1 : 0
+  project      = var.project_id
+  account_id   = "gh-runner-scheduler"
+  display_name = "Github Runner MIG off-hours scaler"
+}
+
+resource "google_project_iam_custom_role" "runner_scheduler" {
+  count       = local.scale_down_enabled ? 1 : 0
+  project     = var.project_id
+  role_id     = "ghRunnerOffHoursScaler"
+  title       = "Github Runner off-hours scaler"
+  description = "Toggle the runner autoscaler and resize the runner MIG"
+  permissions = [
+    "compute.autoscalers.get",
+    "compute.autoscalers.update",
+    "compute.instanceGroupManagers.get",
+    "compute.instanceGroupManagers.update",
+    "compute.instanceGroupManagers.use",
+  ]
+}
+
+resource "google_project_iam_member" "runner_scheduler" {
+  count   = local.scale_down_enabled ? 1 : 0
+  project = var.project_id
+  role    = google_project_iam_custom_role.runner_scheduler[0].id
+  member  = "serviceAccount:${google_service_account.runner_scheduler[0].email}"
+}
+
+resource "google_cloud_scheduler_job" "autoscaler_off" {
+  count       = local.scale_down_enabled ? 1 : 0
+  project     = var.project_id
+  region      = local.scheduler_region
+  name        = "${local.instance_name}-autoscaler-off"
+  description = "Off-hours: stop the runner autoscaler so it cannot scale back up"
+  schedule    = "0 ${var.schedule_working_hours_end} * * ${var.schedule_working_days}"
+  time_zone   = var.schedule_timezone
+
+  http_target {
+    http_method = "PATCH"
+    uri         = local.autoscaler_uri
+    headers     = { "Content-Type" = "application/json" }
+    body        = base64encode(jsonencode({ name = local.autoscaler_name, autoscalingPolicy = { mode = "OFF" } }))
+    oauth_token {
+      service_account_email = google_service_account.runner_scheduler[0].email
+    }
+  }
+
+  depends_on = [google_project_service.cloudscheduler, google_project_iam_member.runner_scheduler]
+}
+
+resource "google_cloud_scheduler_job" "resize_zero" {
+  count       = local.scale_down_enabled ? 1 : 0
+  project     = var.project_id
+  region      = local.scheduler_region
+  name        = "${local.instance_name}-resize-zero"
+  description = "Off-hours: resize the runner MIG to 0 (after the autoscaler is OFF)"
+  schedule    = "2 ${var.schedule_working_hours_end} * * ${var.schedule_working_days}"
+  time_zone   = var.schedule_timezone
+
+  http_target {
+    http_method = "POST"
+    uri         = "${local.compute_api}/instanceGroupManagers/${local.instance_name}-mig/resize?size=0"
+    oauth_token {
+      service_account_email = google_service_account.runner_scheduler[0].email
+    }
+  }
+
+  depends_on = [google_project_service.cloudscheduler, google_project_iam_member.runner_scheduler]
+}
+
+resource "google_cloud_scheduler_job" "autoscaler_on" {
+  count       = local.scale_down_enabled ? 1 : 0
+  project     = var.project_id
+  region      = local.scheduler_region
+  name        = "${local.instance_name}-autoscaler-on"
+  description = "Working hours: start the runner autoscaler again"
+  schedule    = "0 ${var.schedule_working_hours_start} * * ${var.schedule_working_days}"
+  time_zone   = var.schedule_timezone
+
+  http_target {
+    http_method = "PATCH"
+    uri         = local.autoscaler_uri
+    headers     = { "Content-Type" = "application/json" }
+    body        = base64encode(jsonencode({ name = local.autoscaler_name, autoscalingPolicy = { mode = "ON" } }))
+    oauth_token {
+      service_account_email = google_service_account.runner_scheduler[0].email
+    }
+  }
+
+  depends_on = [google_project_service.cloudscheduler, google_project_iam_member.runner_scheduler]
 }
